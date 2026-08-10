@@ -5,14 +5,15 @@
  * 1. Open Extensions > Apps Script in the tracker.
  * 2. Add this file to the bound project.
  * 3. Run installWorkadaPatch once and approve the requested permission.
- * 4. Reload the spreadsheet. Use the Tracker menu to add, offboard, cancel, or restore contributors.
+ * 4. Reload the spreadsheet. Use the Tracker menu to add, offboard, cancel, restore,
+ *    or review hidden offboarded contributors.
  *
  * Offboarding is reversible. It preserves contributor tabs, roster rows,
  * metrics rows, and historical data.
  */
 
 const WORKADA_PATCH = Object.freeze({
-  version: '2.1.0',
+  version: '2.2.0',
   templateSheet: '_Contributor Template',
   offboardingLogSheet: '_Offboarding Log',
   startSheet: 'Start Here',
@@ -74,7 +75,15 @@ const WORKADA_CONTRIBUTOR_SCHEMAS = Object.freeze([
 ]);
 
 function onOpen() {
-  SpreadsheetApp.getUi()
+  const ui = SpreadsheetApp.getUi();
+  const offboardedRecordsMenu = ui.createMenu('Offboarded Records')
+    .addItem('Show Offboarded Contributors', 'showWorkadaOffboardedContributors')
+    .addItem('Hide Offboarded Contributors', 'hideWorkadaOffboardedContributors')
+    .addSeparator()
+    .addItem('View Offboarding Log', 'viewWorkadaOffboardingLog')
+    .addItem('Hide Offboarding Log', 'hideWorkadaOffboardingLog');
+
+  ui
     .createMenu(WORKADA_PATCH.menuName)
     .addItem('Add Contributor', 'addWorkadaContributor')
     .addSeparator()
@@ -82,6 +91,7 @@ function onOpen() {
     .addItem('Cancel Offboarding', 'cancelWorkadaOffboarding')
     .addItem('Finalize Offboarding', 'finalizeWorkadaOffboarding')
     .addItem('Restore Selected Contributor', 'restoreWorkadaContributor')
+    .addSubMenu(offboardedRecordsMenu)
     .addSeparator()
     .addItem('Install / Repair Patch', 'installWorkadaPatch')
     .addToUi();
@@ -109,7 +119,8 @@ function installWorkadaPatch() {
     ensureContributorTemplate_(ss, contributorSheets);
     const reportingStatusColumn = ensureReportingStatusColumn_(core.log);
     ensureOffboardingLog_(ss);
-    makeSummaryExpandable_(core.summary, core.log, reportingStatusColumn);
+    makeSummaryExpandable_(core.summary, core.roster, core.log, reportingStatusColumn);
+    setFinalizedOffboardedRowsHidden_(ss, core, true);
     extendTrackerConditionalFormatting_(core.roster, core.log);
     updateStartHereInstructions_(ss);
 
@@ -151,7 +162,7 @@ function addWorkadaContributor() {
 
     const template = ensureContributorTemplate_(ss, contributorSheets);
     const reportingStatusColumn = ensureReportingStatusColumn_(core.log);
-    makeSummaryExpandable_(core.summary, core.log, reportingStatusColumn);
+    makeSummaryExpandable_(core.summary, core.roster, core.log, reportingStatusColumn);
     extendTrackerConditionalFormatting_(core.roster, core.log);
 
     const contributorNumber = nextContributorNumber_(ss, contributorSheets.length + 1);
@@ -186,6 +197,8 @@ function addWorkadaContributor() {
     );
     core.log.getRange(logRow, reportingStatusColumn)
       .setValue(WORKADA_PATCH.reportingActive);
+    if (core.roster.isRowHiddenByUser(rosterRow)) core.roster.showRows(rosterRow, 1);
+    if (core.log.isRowHiddenByUser(logRow)) core.log.showRows(logRow, 1);
 
     ss.setActiveSheet(newSheet);
     ss.moveActiveSheet(ss.getNumSheets());
@@ -402,7 +415,8 @@ function finalizeWorkadaOffboarding() {
   const response = ui.prompt(
     'Finalize offboarding',
     `You are about to offboard ${snapshot.name}\n${snapshot.email}\n\n` +
-      'This will remove the contributor from Pod Summary and hide the contributor tab. ' +
+      'This will remove the contributor from Pod Summary and the active contributor count. ' +
+      'Their Pod Roster row, Weekly Metrics Log row, and contributor tab will be hidden. ' +
       'Historical data will be preserved.\n\nType OFFBOARD to continue.',
     ui.ButtonSet.OK_CANCEL
   );
@@ -436,15 +450,27 @@ function finalizeWorkadaOffboarding() {
       current.reportingStatusColumn
     );
     const previousReportingStatus = current.reportingStatus || WORKADA_PATCH.reportingActive;
-    const wasHidden = current.contributorSheet.isSheetHidden();
+    const sheetWasHidden = current.contributorSheet.isSheetHidden();
+    const rosterRowWasHidden = core.roster.isRowHiddenByUser(current.rosterRow);
+    const metricsRowWasHidden = core.log.isRowHiddenByUser(current.metricsRow);
     let hidSheet = false;
+    let hidRosterRow = false;
+    let hidMetricsRow = false;
 
     try {
       stageCell.setValue('Offboarded');
       reportingCell.setValue(WORKADA_PATCH.reportingOffboarded);
-      if (!wasHidden) {
+      if (!sheetWasHidden) {
         current.contributorSheet.hideSheet();
         hidSheet = true;
+      }
+      if (!rosterRowWasHidden) {
+        core.roster.hideRows(current.rosterRow, 1);
+        hidRosterRow = true;
+      }
+      if (!metricsRowWasHidden) {
+        core.log.hideRows(current.metricsRow, 1);
+        hidMetricsRow = true;
       }
 
       appendOffboardingEvent_(ss, current, {
@@ -454,13 +480,15 @@ function finalizeWorkadaOffboarding() {
         restoreStage: restoreStage,
         note: restoreStage === 'Offboarding'
           ? 'Offboarding was started through the Stage dropdown, so the earlier active stage was not recorded.'
-          : 'Contributor removed from current dashboard reporting; historical data preserved.',
+          : 'Contributor removed from active reporting; roster row, metrics row, and tab hidden; history preserved.',
       });
       SpreadsheetApp.flush();
     } catch (error) {
       stageCell.setValue('Offboarding');
       reportingCell.setValue(previousReportingStatus);
       if (hidSheet) current.contributorSheet.showSheet();
+      if (hidRosterRow) core.roster.showRows(current.rosterRow, 1);
+      if (hidMetricsRow) core.log.showRows(current.metricsRow, 1);
       SpreadsheetApp.flush();
       throw error;
     }
@@ -475,8 +503,8 @@ function finalizeWorkadaOffboarding() {
 
 /**
  * Restores a contributor who was finalized by this patch. Reporting resumes,
- * the contributor tab is shown, and the recorded prior stage is restored when
- * it is available.
+ * the contributor tab and active tracker rows are shown, and the recorded prior
+ * stage is restored when it is available.
  */
 function restoreWorkadaContributor() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -508,7 +536,8 @@ function restoreWorkadaContributor() {
   const response = ui.prompt(
     'Restore contributor',
     `Restore ${snapshot.name}\n${snapshot.email}\n\n` +
-      `The contributor tab will be shown and reporting will resume. Stage will be set to ${restoreStage}.\n\n` +
+      `The contributor tab and active tracker rows will be shown, and reporting will resume. ` +
+      `Stage will be set to ${restoreStage}.\n\n` +
       'Type RESTORE to continue.',
     ui.ButtonSet.OK_CANCEL
   );
@@ -547,12 +576,16 @@ function restoreWorkadaContributor() {
       current.metricsRow,
       current.reportingStatusColumn
     );
-    const wasHidden = current.contributorSheet.isSheetHidden();
+    const sheetWasHidden = current.contributorSheet.isSheetHidden();
+    const rosterRowWasHidden = core.roster.isRowHiddenByUser(current.rosterRow);
+    const metricsRowWasHidden = core.log.isRowHiddenByUser(current.metricsRow);
 
     try {
       stageCell.setValue(restoreStage);
       reportingCell.setValue(WORKADA_PATCH.reportingActive);
-      if (wasHidden) current.contributorSheet.showSheet();
+      if (sheetWasHidden) current.contributorSheet.showSheet();
+      if (rosterRowWasHidden) core.roster.showRows(current.rosterRow, 1);
+      if (metricsRowWasHidden) core.log.showRows(current.metricsRow, 1);
 
       appendOffboardingEvent_(ss, current, {
         action: 'Contributor restored',
@@ -561,14 +594,20 @@ function restoreWorkadaContributor() {
         restoreStage: restoreStage,
         note: restoreStage === 'Offboarding'
           ? 'Earlier active stage was unavailable. Pod leader should choose the correct active Stage.'
-          : 'Contributor returned to dashboard reporting.',
+          : 'Contributor returned to active reporting; roster row, metrics row, and tab shown.',
       });
       SpreadsheetApp.flush();
     } catch (error) {
       stageCell.setValue('Offboarded');
       reportingCell.setValue(WORKADA_PATCH.reportingOffboarded);
-      if (wasHidden && !current.contributorSheet.isSheetHidden()) {
+      if (sheetWasHidden && !current.contributorSheet.isSheetHidden()) {
         current.contributorSheet.hideSheet();
+      }
+      if (rosterRowWasHidden && !core.roster.isRowHiddenByUser(current.rosterRow)) {
+        core.roster.hideRows(current.rosterRow, 1);
+      }
+      if (metricsRowWasHidden && !core.log.isRowHiddenByUser(current.metricsRow)) {
+        core.log.hideRows(current.metricsRow, 1);
       }
       SpreadsheetApp.flush();
       throw error;
@@ -576,6 +615,85 @@ function restoreWorkadaContributor() {
   });
 
   ss.toast(`${snapshot.name} has been restored to reporting.`, 'Workada Tracker', 7);
+}
+
+/**
+ * Reveals finalized contributors in Pod Roster and Weekly Metrics Log so a pod
+ * leader can review or restore them. Individual contributor tabs stay hidden.
+ */
+function showWorkadaOffboardedContributors() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let count = 0;
+
+  withWorkadaDocumentLock_(function() {
+    const core = getCoreSheets_(ss);
+    prepareOffboardingInfrastructure_(ss, core);
+    count = setFinalizedOffboardedRowsHidden_(ss, core, false);
+  });
+
+  ss.setActiveSheet(ss.getSheetByName(WORKADA_PATCH.rosterSheet));
+  ss.toast(
+    count
+      ? `${count} offboarded contributor record${count === 1 ? '' : 's'} shown. Contributor tabs remain hidden.`
+      : 'No finalized offboarded contributors were found.',
+    'Workada Tracker',
+    7
+  );
+}
+
+/**
+ * Returns finalized contributors to the active-only view. No data is deleted.
+ */
+function hideWorkadaOffboardedContributors() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let count = 0;
+
+  withWorkadaDocumentLock_(function() {
+    const core = getCoreSheets_(ss);
+    prepareOffboardingInfrastructure_(ss, core);
+    count = setFinalizedOffboardedRowsHidden_(ss, core, true);
+  });
+
+  ss.toast(
+    count
+      ? `${count} offboarded contributor record${count === 1 ? '' : 's'} hidden.`
+      : 'No finalized offboarded contributors were found.',
+    'Workada Tracker',
+    6
+  );
+}
+
+function viewWorkadaOffboardingLog() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let auditLog;
+
+  withWorkadaDocumentLock_(function() {
+    auditLog = ensureOffboardingLog_(ss);
+    if (auditLog.isSheetHidden()) auditLog.showSheet();
+  });
+
+  ss.setActiveSheet(auditLog);
+  ss.toast(
+    'Offboarding Log shown. Use Tracker → Offboarded Records → Hide Offboarding Log when finished.',
+    'Workada Tracker',
+    8
+  );
+}
+
+function hideWorkadaOffboardingLog() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  withWorkadaDocumentLock_(function() {
+    const auditLog = ensureOffboardingLog_(ss);
+    const fallback = ss.getSheetByName(WORKADA_PATCH.startSheet) ||
+      ss.getSheetByName(WORKADA_PATCH.rosterSheet);
+    if (ss.getActiveSheet().getSheetId() === auditLog.getSheetId() && fallback) {
+      ss.setActiveSheet(fallback);
+    }
+    if (!auditLog.isSheetHidden()) auditLog.hideSheet();
+  });
+
+  ss.toast('Offboarding Log hidden.', 'Workada Tracker', 5);
 }
 
 function withWorkadaDocumentLock_(callback) {
@@ -591,7 +709,7 @@ function withWorkadaDocumentLock_(callback) {
 function prepareOffboardingInfrastructure_(ss, core) {
   const reportingStatusColumn = ensureReportingStatusColumn_(core.log);
   ensureOffboardingLog_(ss);
-  makeSummaryExpandable_(core.summary, core.log, reportingStatusColumn);
+  makeSummaryExpandable_(core.summary, core.roster, core.log, reportingStatusColumn);
 }
 
 function getSelectedRosterContributor_(ss, core) {
@@ -754,6 +872,116 @@ function assertSameContributor_(expected, current) {
       'The selected contributor changed while the confirmation was open. No changes were made.'
     );
   }
+}
+
+/**
+ * Finds every contributor whose internal reporting status is Offboarded. The
+ * relationship is resolved through the contributor-tab formulas rather than
+ * assuming Pod Roster and Weekly Metrics Log rows are still aligned.
+ */
+function getFinalizedOffboardedContributors_(ss, core) {
+  const statusColumn = getReportingStatusColumn_(core.log);
+  const logLastRow = core.log.getLastRow();
+  if (logLastRow < 2) return [];
+
+  const logRowCount = logLastRow - 1;
+  const statuses = core.log.getRange(2, statusColumn, logRowCount, 1).getDisplayValues();
+  const logNames = core.log.getRange(2, 2, logRowCount, 1).getDisplayValues();
+  const logFormulas = core.log.getRange(2, 2, logRowCount, 1).getFormulas();
+
+  const rosterLastRow = core.roster.getLastRow();
+  if (rosterLastRow < 3) {
+    if (statuses.some((row) => String(row[0]).trim() === WORKADA_PATCH.reportingOffboarded)) {
+      throw new Error('Weekly Metrics Log contains offboarded contributors, but Pod Roster is empty.');
+    }
+    return [];
+  }
+
+  const rosterRowCount = rosterLastRow - 2;
+  const rosterNames = core.roster.getRange(3, 2, rosterRowCount, 1).getDisplayValues();
+  const rosterFormulas = core.roster.getRange(3, 2, rosterRowCount, 1).getFormulas();
+  const rosterRowsBySheet = {};
+
+  rosterFormulas.forEach((row, index) => {
+    const sheetName = extractReferencedSheetName_(row[0]);
+    if (!sheetName) return;
+    if (!rosterRowsBySheet[sheetName]) rosterRowsBySheet[sheetName] = [];
+    rosterRowsBySheet[sheetName].push({
+      rosterRow: index + 3,
+      name: String(rosterNames[index][0]).trim(),
+    });
+  });
+
+  const finalized = [];
+  statuses.forEach((row, index) => {
+    if (String(row[0]).trim() !== WORKADA_PATCH.reportingOffboarded) return;
+
+    const metricsRow = index + 2;
+    const name = String(logNames[index][0]).trim();
+    const sheetName = extractReferencedSheetName_(logFormulas[index][0]);
+    const matches = sheetName ? (rosterRowsBySheet[sheetName] || []) : [];
+
+    if (!sheetName || matches.length !== 1) {
+      throw new Error(
+        `Could not uniquely match offboarded Weekly Metrics Log row ${metricsRow} to Pod Roster. ` +
+        'No visibility changes were made.'
+      );
+    }
+    if (!name || matches[0].name !== name) {
+      throw new Error(
+        `The contributor name on Weekly Metrics Log row ${metricsRow} does not match Pod Roster. ` +
+        'No visibility changes were made.'
+      );
+    }
+
+    const contributorSheet = ss.getSheetByName(sheetName);
+    if (!contributorSheet || getContributorSchema_(contributorSheet) === null) {
+      throw new Error(
+        `The preserved contributor tab for ${name} could not be verified. No visibility changes were made.`
+      );
+    }
+
+    finalized.push({
+      name: name,
+      rosterRow: matches[0].rosterRow,
+      metricsRow: metricsRow,
+      contributorSheet: contributorSheet,
+    });
+  });
+
+  return finalized;
+}
+
+/**
+ * Hides or reveals the active-tracker rows for finalized contributors. Tabs
+ * remain hidden in both modes and are shown only by Restore Selected Contributor.
+ */
+function setFinalizedOffboardedRowsHidden_(ss, core, rowsHidden) {
+  const contributors = getFinalizedOffboardedContributors_(ss, core);
+
+  contributors.forEach((contributor) => {
+    if (!contributor.contributorSheet.isSheetHidden()) {
+      contributor.contributorSheet.hideSheet();
+    }
+
+    if (rowsHidden) {
+      if (!core.roster.isRowHiddenByUser(contributor.rosterRow)) {
+        core.roster.hideRows(contributor.rosterRow, 1);
+      }
+      if (!core.log.isRowHiddenByUser(contributor.metricsRow)) {
+        core.log.hideRows(contributor.metricsRow, 1);
+      }
+    } else {
+      if (core.roster.isRowHiddenByUser(contributor.rosterRow)) {
+        core.roster.showRows(contributor.rosterRow, 1);
+      }
+      if (core.log.isRowHiddenByUser(contributor.metricsRow)) {
+        core.log.showRows(contributor.metricsRow, 1);
+      }
+    }
+  });
+
+  return contributors.length;
 }
 
 function ensureOffboardingLog_(ss) {
@@ -1179,28 +1407,70 @@ function getReportingStatusColumn_(log) {
   return column;
 }
 
-function makeSummaryExpandable_(summary, log, reportingStatusColumn) {
+function makeSummaryExpandable_(summary, roster, log, reportingStatusColumn) {
   const layout = getWeeklyMetricsLayout_(log);
   const statusColumn = reportingStatusColumn || getReportingStatusColumn_(log);
-  const range = function(column) {
+  const logRange = function(column) {
     const letter = columnLetter_(column);
     return `'${WORKADA_PATCH.logSheet}'!$${letter}$2:$${letter}`;
   };
-  const statusRange = range(statusColumn);
+  const boundedLogRange = function(column) {
+    const letter = columnLetter_(column);
+    return `'${WORKADA_PATCH.logSheet}'!$${letter}$2:$${letter}$${log.getMaxRows()}`;
+  };
+  const rosterRange = function(column) {
+    const letter = columnLetter_(column);
+    return `'${WORKADA_PATCH.rosterSheet}'!$${letter}$3:$${letter}$${roster.getMaxRows()}`;
+  };
+  const statusRange = logRange(statusColumn);
+  const activeStatusLookup =
+    `ARRAYFORMULA(IFNA(VLOOKUP(${rosterRange(2)},` +
+    `{${boundedLogRange(layout.contributorColumn)},${boundedLogRange(statusColumn)}},` +
+    `2,FALSE),"${WORKADA_PATCH.reportingOffboarded}"))`;
+  const activeRosterCount = function(condition) {
+    return `=SUMPRODUCT(N(${condition}),N(${activeStatusLookup}="${WORKADA_PATCH.reportingActive}"))`;
+  };
 
   summary.getRange('A2').setValue(
-    'Rolled up from the Weekly Metrics Log; finalized offboarded contributors are excluded.'
+    'Active-only reporting: pending Offboarding contributors remain included; finalized Offboarded contributors are excluded.'
   );
   summary.getRange('B5:B13').setFormulas([
-    [`=COUNTIFS(${range(layout.weeksLoggedColumn)},">0",${statusRange},"<>Offboarded")`],
-    [`=COUNTIFS(${range(layout.latestTrendColumn)},"*up*",${statusRange},"<>Offboarded")`],
-    [`=COUNTIFS(${range(layout.latestTrendColumn)},"*down*",${statusRange},"<>Offboarded")`],
-    [`=COUNTIFS(${range(layout.latestTrendColumn)},"*flat*",${statusRange},"<>Offboarded")`],
-    [`=IFERROR(AVERAGEIFS(${range(layout.latestProductivityColumn)},${statusRange},"<>Offboarded"),"")`],
-    [`=IFERROR(AVERAGEIFS(${range(layout.latestDefectRateColumn)},${statusRange},"<>Offboarded"),"")`],
-    [`=IFERROR(AVERAGEIFS(${range(layout.latestAvgScoreColumn)},${statusRange},"<>Offboarded"),"")`],
-    [`=SUMIF(${statusRange},"<>Offboarded",${range(layout.latestAttemptsColumn)})`],
-    [`=SUMIF(${statusRange},"<>Offboarded",${range(layout.latestHoursWorkedColumn)})`],
+    [`=COUNTIFS(${logRange(layout.weeksLoggedColumn)},">0",${statusRange},"${WORKADA_PATCH.reportingActive}")`],
+    [`=COUNTIFS(${logRange(layout.latestTrendColumn)},"*up*",${statusRange},"${WORKADA_PATCH.reportingActive}")`],
+    [`=COUNTIFS(${logRange(layout.latestTrendColumn)},"*down*",${statusRange},"${WORKADA_PATCH.reportingActive}")`],
+    [`=COUNTIFS(${logRange(layout.latestTrendColumn)},"*flat*",${statusRange},"${WORKADA_PATCH.reportingActive}")`],
+    [`=IFERROR(AVERAGEIFS(${logRange(layout.latestProductivityColumn)},${statusRange},"${WORKADA_PATCH.reportingActive}"),"")`],
+    [`=IFERROR(AVERAGEIFS(${logRange(layout.latestDefectRateColumn)},${statusRange},"${WORKADA_PATCH.reportingActive}"),"")`],
+    [`=IFERROR(AVERAGEIFS(${logRange(layout.latestAvgScoreColumn)},${statusRange},"${WORKADA_PATCH.reportingActive}"),"")`],
+    [`=SUMIF(${statusRange},"${WORKADA_PATCH.reportingActive}",${logRange(layout.latestAttemptsColumn)})`],
+    [`=SUMIF(${statusRange},"${WORKADA_PATCH.reportingActive}",${logRange(layout.latestHoursWorkedColumn)})`],
+  ]);
+
+  const activeContributorRow = summary.getRange('A14:B14');
+  if (activeContributorRow.getDisplayValues()[0].every((value) => value === '')) {
+    summary.getRange('A13:B13').copyTo(
+      activeContributorRow,
+      SpreadsheetApp.CopyPasteType.PASTE_FORMAT,
+      false
+    );
+  }
+
+  summary.getRange('A14').setValue('Active contributors');
+  summary.getRange('B14').setFormula(
+    `=COUNTIFS(${logRange(layout.contributorColumn)},"<>",${statusRange},"${WORKADA_PATCH.reportingActive}")`
+  );
+  summary.getRange('A15').setValue('Roster snapshot (active contributors only)');
+  summary.getRange('A16:A19').setValues([
+    ['In calibration'],
+    ['In MM tasking'],
+    ['At risk'],
+    ['Inactive 7+ days'],
+  ]);
+  summary.getRange('B16:B19').setFormulas([
+    [activeRosterCount(`${rosterRange(4)}="Calibration"`)],
+    [activeRosterCount(`${rosterRange(4)}="MM Tasking"`)],
+    [activeRosterCount(`${rosterRange(4)}="At Risk"`)],
+    [activeRosterCount(`${rosterRange(8)}>=7`)],
   ]);
 }
 
@@ -1219,15 +1489,15 @@ function updateStartHereInstructions_(ss) {
     ],
     [
       '2. Finalize offboarding',
-      'When offboarding is complete, select the row and choose Tracker → Finalize Offboarding. Type OFFBOARD to hide the tab and remove the contributor from Pod Summary.',
+      'When offboarding is complete, select the row and choose Tracker → Finalize Offboarding. Type OFFBOARD to remove the contributor from active reporting and hide their Pod Roster row, Weekly Metrics Log row, and contributor tab.',
     ],
     [
-      '3. Restore if needed',
-      'Select the offboarded roster row, choose Tracker → Restore Selected Contributor, and type RESTORE. The tab and reporting are restored.',
+      '3. Review or restore',
+      'Choose Tracker → Offboarded Records → Show Offboarded Contributors. Select the revealed Pod Roster row, choose Restore Selected Contributor, and type RESTORE. Restoring shows both rows and the contributor tab. Use Hide Offboarded Contributors when finished reviewing.',
     ],
     [
       'History is preserved',
-      'The contributor tab, Pod Roster row, Weekly Metrics Log row, historical metrics, and audit history are not deleted.',
+      'The contributor tab, Pod Roster row, Weekly Metrics Log row, historical metrics, and audit history are hidden—not deleted.',
     ],
     [
       'Important safeguard',
